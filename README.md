@@ -127,6 +127,57 @@ Sync workflows call it the same way, without `await`. `queues.send(queue_id, mes
 idempotency_key=None)` works outside workflows too (blocking; without a key, each call gets a random
 one, kept across its resends).
 
+### Lake pipeline steps (unreleased)
+
+Use `parse_lake_input(ctx.input)` to validate a Lake request. Check
+`lake_matches_run(ctx.input, ctx.run.id)` before a gate or delivery uses
+application privileges. Apply your approval policy and return
+`decide_lake(ctx.input, "approve")` or `decide_lake(ctx.input, "reject")`.
+The decision carries the review ID and digest. For an after-publication
+action, deduplicate the external effect by `delivery["deliveryId"]` before
+returning `acknowledge_lake(ctx.input)`. A retry can arrive in a new run.
+Optional `pipelineId` and `pipelineRunId` fields on run metadata link to
+Lake when the viewer has access.
+
+A transform needs its assigned workload bot's own bearer and the permissions
+`lake.pipelines.readStepInput` and `lake.pipelines.writeStepOutput` on the
+pipeline. The default API is `https://lake.ezghcloud.com`. This identity
+transform assumes matching input and output schemas.
+
+```python
+import os
+
+from ezgh_workflows import Context, LakeClient, LakeSealed, LakeWriter, transform_lake, workflow
+
+
+def copy(lake: LakeClient, output: LakeWriter) -> None:
+    reader = lake.open_input("clean")
+    for part, data in reader:
+        output.write_part(data, part["rows"])
+
+
+@workflow("copy_orders")
+async def copy_orders(ctx: Context) -> LakeSealed:
+    return await transform_lake(ctx, "copy", copy, api_key=os.environ["WORKLOAD_BOT_KEY"])
+```
+
+The transform function is a plain `def`. It runs in one durable step on a
+worker thread. For a `SyncContext`, call `transform_lake` without `await`.
+The helper checks the derived run ID before using the credential. The
+reader provides `reader.schema` even for an empty input. Each part is one
+complete Arrow IPC stream of at most 8 MiB. The reader verifies length
+and SHA-256 before yielding any bytes. Use your Arrow library to generate
+schema-compatible parts. Keep bytes inside the step and propagate failures.
+
+The journal records only the sealed artifact ID and manifest digest.
+Writing no parts seals zero rows with the assigned schema. On retry,
+reproduce all parts in order from zero. The writer checks previously
+acknowledged parts and any prior seal and skips matching writes. The limit
+is 8,192 parts. Outside a workflow, use `LakeClient(input, api_key=...)`
+and `resume_output()`. Discard a failed writer and resume from the service
+before calling `write_part` and `seal`. Lake validates Arrow data, current
+permissions and matching workflow completion independently.
+
 ### Waiting for a message
 
 `ctx.step.wait_for_message(name, *, queue_id, key, timeout_seconds)` suspends the run until a

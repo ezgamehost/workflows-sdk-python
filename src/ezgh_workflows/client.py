@@ -46,6 +46,8 @@ class RunStep(TypedDict):
 
 
 class Run(TypedDict):
+    pipelineId: NotRequired[str | None]
+    pipelineRunId: NotRequired[str | None]
     id: str
     runKey: str | None
     appId: str

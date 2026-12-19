@@ -72,7 +72,16 @@ class AbortableRequest:
         self._conn: http.client.HTTPConnection | None = None
         self._aborted = False
 
-    def request(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> Response:
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        *,
+        max_response: int | None = None,
+    ) -> Response:
         u = urllib.parse.urlsplit(url)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise HttpError("InvalidURL")
@@ -89,6 +98,21 @@ class AbortableRequest:
             path = (u.path or "/") + (f"?{u.query}" if u.query else "")
             conn.request(method, path, body=body, headers={"User-Agent": "ezgh-workflows-python", **headers})
             r = conn.getresponse()
+            if max_response is not None:
+                # Bounded exchanges need complete, unambiguous responses. Never
+                # truncate one to fit, or copy error bodies into the caller.
+                if r.status not in (200, 201):
+                    return Response(r.status, _headers(r.headers), b"")
+                if any(
+                    len(r.headers.get_all(k, [])) > 1
+                    for k in ("Content-Type", "Content-Length", "Content-Encoding", "X-Lake-Digest")
+                ):
+                    raise HttpError("AmbiguousHeaders")
+                limit = min(MAX_RESPONSE, max(0, max_response))
+                data = r.read(limit + 1)
+                if len(data) > limit:
+                    raise HttpError("ResponseTooLarge")
+                return Response(r.status, _headers(r.headers), data)
             data = r.read(MAX_RESPONSE + 1)
             return Response(r.status, _headers(r.headers), data[:MAX_RESPONSE])
         except (OSError, http.client.HTTPException, ValueError) as e:

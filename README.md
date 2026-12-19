@@ -165,7 +165,7 @@ The transform function is a plain `def`. It runs in one durable step on a
 worker thread. For a `SyncContext`, call `transform_lake` without `await`.
 The helper checks the derived run ID before using the credential. The
 reader provides `reader.schema` even for an empty input. Each part is one
-complete Arrow IPC stream of at most 8 MiB. The reader verifies length
+nonempty Arrow IPC stream of at most 8 MiB. The reader verifies length
 and SHA-256 before yielding any bytes. Use your Arrow library to generate
 schema-compatible parts. Keep bytes inside the step and propagate failures.
 

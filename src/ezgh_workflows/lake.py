@@ -257,9 +257,14 @@ def acknowledge_lake(value: object) -> LakeAcknowledgement:
 def _part(value: object, ordinal: int) -> LakePart:
     p = _obj(value, "ordinal bytes rows digest")
     size = _count(p["bytes"])
-    if not 0 < int(size) <= _PART_BYTES or _int(p["ordinal"], 0, _MAX_PARTS - 1) != ordinal:
+    rows = _count(p["rows"])
+    if (
+        not 0 < int(rows) <= 8 * int(size)
+        or not 0 < int(size) <= _PART_BYTES
+        or _int(p["ordinal"], 0, _MAX_PARTS - 1) != ordinal
+    ):
         _invalid()
-    return LakePart(ordinal=ordinal, bytes=size, rows=_count(p["rows"]), digest=_text(p["digest"], _DIGEST))
+    return LakePart(ordinal=ordinal, bytes=size, rows=rows, digest=_text(p["digest"], _DIGEST))
 
 
 def _encode(v: object) -> bytes:
@@ -512,7 +517,11 @@ class LakeWriter:
         if not isinstance(data, bytes) or not 0 < len(data) <= _PART_BYTES or self._ordinal >= _MAX_PARTS:
             _invalid()
         n = _count(str(rows) if type(rows) is int else rows)
-        if self._rows + int(n) > _MAX_ROWS or self._bytes + len(data) > int(self._client._assignment["maxBytes"]):
+        if (
+            not 0 < int(n) <= 8 * len(data)
+            or self._rows + int(n) > _MAX_ROWS
+            or self._bytes + len(data) > int(self._client._assignment["maxBytes"])
+        ):
             _invalid()
         part = LakePart(ordinal=self._ordinal, bytes=str(len(data)), rows=n, digest=hashlib.sha256(data).hexdigest())
         if self._ordinal < len(self._parts):

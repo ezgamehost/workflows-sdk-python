@@ -337,3 +337,9 @@ async def test_step_errors_never_expose_secrets(fake: LocalLake, status: int) ->
     assert cmd["retryable"] is (status != 403)
     if status in (429, 503):
         assert cmd["retryAfterMs"] == 17000
+
+
+@pytest.mark.parametrize("rows", ["0", "25"])
+def test_nonempty_part_row_bounds(rows: str) -> None:
+    with pytest.raises(ValueError):
+        lake_manifest_digest(SCHEMA, [{"ordinal": 0, "bytes": "3", "rows": rows, "digest": PARTS[0]["digest"]}])

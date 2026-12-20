@@ -127,7 +127,7 @@ Sync workflows call it the same way, without `await`. `queues.send(queue_id, mes
 idempotency_key=None)` works outside workflows too (blocking; without a key, each call gets a random
 one, kept across its resends).
 
-### Lake pipeline steps (unreleased)
+### Lake pipeline steps
 
 Use `parse_lake_input(ctx.input)` to validate a Lake request. Check
 `lake_matches_run(ctx.input, ctx.run.id)` before a gate or delivery uses

@@ -7,6 +7,7 @@ with the API's camelCase keys, so fields a later API adds pass through untouched
 import asyncio
 import json
 import math
+import re
 import time
 import urllib.parse
 import uuid
@@ -21,6 +22,7 @@ from .protocol._codec import dumps_bytes, encode_value
 _sleep = time.sleep
 _NO_BODY: Any = object()
 DEFAULT_BASE_URL = "https://workflows-api.ezghcloud.com"
+LABEL_KEY = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
 class WorkflowsApiError(Exception):
@@ -463,6 +465,9 @@ class Client:
     ) -> RunList:
         """The project's runs, newest first; with labels, those that carry every one of them. The list
         lags changes by about a second."""
+        for k in labels or {}:
+            if not isinstance(k, str) or not LABEL_KEY.fullmatch(k):  # a ":" in it would filter by another label
+                raise ValueError(f"A label key matches ^[A-Za-z0-9_.-]{{1,64}}$; got {k!r}")
         query = _query(
             status=status,
             appId=app_id,

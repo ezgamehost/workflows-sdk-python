@@ -260,3 +260,13 @@ def test_send_posts_any_json_body(rec: Recorder) -> None:
     assert [c[2]["Idempotency-Key"] for c in rec.calls] == ["k", "k"]
     client().send("r", "message", None)
     assert json.loads(rec.calls[-1][3] or b"") == {"name": "message", "body": None}
+
+
+@pytest.mark.parametrize("key", ["a:b", "", "has space", "x" * 65])
+def test_label_filters_refuse_keys_no_run_can_have(rec: Recorder, key: str) -> None:
+    # "a:b" would filter by the label a, whose value starts with "b:", and cancel other runs.
+    with pytest.raises(ValueError):
+        client().list_runs(labels={key: "c"})
+    with pytest.raises(ValueError):
+        client().cancel_all(labels={key: "c"})
+    assert rec.calls == []

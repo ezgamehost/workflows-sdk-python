@@ -927,6 +927,11 @@ class Execution:
                 continue
             pending.sort(key=lambda c: c.order)
             if step_inv:
+                patched = next((p for p in pending if p.produce == "patched"), None)
+                if patched is not None and all(p.step_id != inv.get("targetStepId") for p in pending):
+                    # The target, planned by older code, may lie behind it: answer, and record nothing.
+                    self._resolve(patched, self._decide_patched(patched))
+                    continue
                 return await self._step_invocation(pending)
             if inv["cancel"] and not self.cancel_thrown:
                 # step.patched still answers while cancelling: the cancel goes to the first other call.
@@ -976,18 +981,7 @@ class Execution:
                     recorded_value = iso_from_ms(math.floor(self.now() * 1000))
                     live = datetime.fromtimestamp(parse_time(recorded_value), UTC)
                 elif head.produce == "patched":
-                    # An entry no call has claimed: the run went past this point on older code.
-                    recorded_value = live = self.journal.keys() <= {k.step_id for k in self.calls}
-                    # Later calls with this id find the answer recorded.
-                    self.journal[head.step_id] = {
-                        "seq": 2**62,
-                        "stepId": head.step_id,
-                        "name": head.name,
-                        "kind": "value",
-                        "status": "completed",
-                        "attempt": 1,
-                        "output": live,
-                    }
+                    recorded_value = live = self._decide_patched(head)
                 else:
                     recorded_value = live = str(uuidlib.uuid4())
                 self.outbox.append(
@@ -1033,6 +1027,24 @@ class Execution:
             )
             return self._end([{"type": "runFailed", "error": encode_error(err)}])
         return self._end(commands)
+
+    def _decide_patched(self, c: _Call) -> bool:
+        """step.patched's answer at the frontier: False when the journal holds an entry no call has
+        claimed, so the run went past this point on older code. Another patched record doesn't count:
+        its call may have been deleted since."""
+        claimed = {k.step_id for k in self.calls}
+        new = all(sid in claimed or sid.startswith("patched:") for sid in self.journal)
+        # Later calls with this id find the answer recorded.
+        self.journal[c.step_id] = {
+            "seq": 2**62,
+            "stepId": c.step_id,
+            "name": c.name,
+            "kind": "value",
+            "status": "completed",
+            "attempt": 1,
+            "output": new,
+        }
+        return new
 
     async def _create_callback(self, c: _Call) -> None:
         """Mints the token (the run's shard), records it in an acknowledged checkpoint, and only

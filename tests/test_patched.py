@@ -100,10 +100,35 @@ async def test_it_answers_while_cancelling() -> None:
     assert types(cmds) == ["stepCompleted", "runFailed"] and cmds[1]["error"]["code"] == "workflows.cancelled"
 
 
-async def test_a_step_invocation_never_decides() -> None:
+async def test_a_retired_patchs_record_does_not_count() -> None:
+    journal = [entry(1, "patched:v1", step_id="patched:v1", kind="value", output=True)]
+    cmds = await execute(invocation("patched", entries=journal), patched, FakeLive())
+    assert cmds[-1] == {"type": "runCompleted", "output": "new"}
+
+
+async def test_a_step_invocation_answers_without_recording() -> None:
+    @workflow("planned")
+    async def planned(ctx: Context) -> Any:
+        if await ctx.step.patched("v2") or await ctx.step.patched("v2"):
+            return await ctx.step.run("new", lambda: "new")
+        return await asyncio.gather(ctx.step.run("a", lambda: 1), ctx.step.run("b", lambda: 2))
+
+    journal = [entry(1, "a", "running", attempt=0), entry(2, "b", "running", attempt=0)]
     live = FakeLive()
-    cmds = await execute(invocation("patched", kind="step", target=sid("new")), patched, live)
-    assert cmds == [] and live.checkpoints == []
+    cmds = await execute(invocation("planned", entries=journal, kind="step", target=sid("b")), planned, live)
+    assert [types(cp["commands"]) for cp in live.checkpoints] == [["stepStarted"]]
+    assert cmds == [{"type": "stepCompleted", "stepId": sid("b"), "name": "b", "output": 2}]
+
+
+async def test_a_step_invocation_runs_a_target_it_has_reached_before_answering() -> None:
+    @workflow("racing")
+    async def racing(ctx: Context) -> Any:
+        waits = {ctx.step.patched("v2"), ctx.step.run("a", lambda: 1)}
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+
+    journal = [entry(1, "a", "running", attempt=0)]
+    cmds = await execute(invocation("racing", entries=journal, kind="step", target=sid("a")), racing, FakeLive())
+    assert types(cmds) == ["stepCompleted"]
 
 
 @pytest.mark.parametrize("bad", ["", "has space", "a:b", "v2\n", "x" * 101, None])

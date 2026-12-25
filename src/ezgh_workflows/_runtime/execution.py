@@ -50,7 +50,6 @@ from .context import (
     Callback,
     Context,
     InvocationEnded,
-    RunMessage,
     RunMeta,
     ScheduleMeta,
     Step,
@@ -158,14 +157,6 @@ def _cause_chain(e: BaseException) -> list[BaseException]:
         out.append(cur)
         cur = cur.__cause__
     return out
-
-
-def _run_messages(v: Any) -> list[RunMessage]:
-    """step.receive's messages from the wire: the live answer's or the recorded output."""
-    try:
-        return [RunMessage(m["id"], m["body"], datetime.fromtimestamp(parse_time(m["sentAt"]), UTC)) for m in v]
-    except (KeyError, TypeError, ValueError, OverflowError, OSError) as e:
-        raise CheckpointFailed("workflows-live sent malformed messages") from e
 
 
 def _json_copy(v: Any) -> Any:
@@ -528,8 +519,6 @@ class Execution:
                     return self._resolve(c, datetime.fromtimestamp(parse_time(out), UTC))
                 except (ValueError, OverflowError, OSError):
                     return self._resolve(c, out)
-            if c.produce == "receive":
-                return self._resolve(c, _run_messages(out))
             return self._resolve(c, out)
         if status == "cancelled":
             self.cancel_thrown = True
@@ -973,7 +962,7 @@ class Execution:
                     # step is sent first and no command follows.
                     if self.outbox:
                         await self._checkpoint(self._take_outbox())
-                    self._resolve(head, _run_messages(await self.io.receive(head.step_id, head.name)))
+                    self._resolve(head, await self.io.receive(head.step_id, head.name))
                     continue
                 recorded_value: str | bool
                 live: Any

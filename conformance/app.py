@@ -314,7 +314,7 @@ async def patchedcleanup(ctx: Context) -> Any:
 @workflow("inbox")
 async def inbox(ctx: Context) -> Any:
     await ctx.step.run("work", lambda: 1)
-    return [m.body for m in await ctx.step.receive("message")]
+    return [m["body"] for m in await ctx.step.receive("message")]
 
 
 WORKFLOWS = [

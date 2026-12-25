@@ -99,9 +99,9 @@ else:
 ```
 
 The answer is recorded, so a run keeps its path across replays and later deploys, and asking again
-with the same `id` (`^[A-Za-z0-9._-]{1,100}$`) gives the same answer. Keep the old branch until no
-run started before the deploy is open, then delete it together with the `patched` call. Sync
-workflows call it without `await`.
+with the same `id` (`^[A-Za-z0-9._-]{1,100}$`) gives the same answer. Delete the old branch, together
+with the `patched` call, only once no run is open that started before the deploy, or that failed and
+was retried since. Sync workflows call it without `await`.
 
 ### Sending to a queue
 
@@ -235,8 +235,8 @@ client.send(run_id, "message", {"text": "Look at the last deploy"})
 
 ```python
 for turn in range(20):
-    for m in await ctx.step.receive("message"):   # RunMessage(id, body, sent_at)
-        notes.append(m.body["text"])
+    for m in await ctx.step.receive("message"):   # {"id", "body", "sentAt"}
+        notes.append(m["body"]["text"])
     await ctx.step.run(f"turn-{turn}", lambda: agent.turn(notes))
 ```
 

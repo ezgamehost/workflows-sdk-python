@@ -158,6 +158,8 @@ class HttpLive:
             messages = json.loads(res.body)["messages"]
         except (ValueError, KeyError, TypeError) as e:
             raise CheckpointFailed("workflows-live sent a malformed receive answer") from e
-        if not isinstance(messages, list):
+        if not isinstance(messages, list) or not all(
+            isinstance(m, dict) and {"id", "body", "sentAt"} <= m.keys() for m in messages
+        ):
             raise CheckpointFailed("workflows-live sent a malformed receive answer")
         return messages

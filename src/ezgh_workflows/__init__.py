@@ -2,7 +2,7 @@
 
 from ._container import ContainerCredentialsError
 from ._instance import InstanceCredentialsError, NoBotError
-from ._runtime.context import Callback, Context, RunMessage, RunMeta, ScheduleMeta, SyncCallback, SyncContext
+from ._runtime.context import Callback, Context, InboxMessage, RunMeta, ScheduleMeta, SyncCallback, SyncContext
 from ._runtime.errors import (
     CallbackTimeoutError,
     ChildFailedError,
@@ -54,6 +54,7 @@ __all__ = [
     "Client",
     "ContainerCredentialsError",
     "Context",
+    "InboxMessage",
     "InstanceCredentialsError",
     "LakeAcknowledgement",
     "LakeAfterPublishInput",
@@ -80,7 +81,6 @@ __all__ = [
     "ReceivedMessage",
     "RetryAfterError",
     "RunCancelledError",
-    "RunMessage",
     "RunMeta",
     "ScheduleMeta",
     "SentMessage",

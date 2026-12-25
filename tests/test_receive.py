@@ -1,24 +1,19 @@
 import asyncio
 import json
 import threading
-from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from helpers import FakeLive, entry, invocation, sid, types
 
 import ezgh_workflows._http as http
-from ezgh_workflows import Context, RunCancelledError, RunMessage, SyncContext, workflow
+from ezgh_workflows import Context, RunCancelledError, SyncContext, workflow
 from ezgh_workflows._runtime.execution import execute
 from ezgh_workflows._runtime.live import CheckpointFailed, HttpLive, InvocationSuperseded
 
 WIRE: list[dict[str, Any]] = [
     {"id": "0199a3d0-3333-7000-8000-000000000001", "body": "look", "sentAt": "2026-12-24T09:00:00.123Z"},
     {"id": "0199a3d0-3333-7000-8000-000000000002", "body": {"stop": True}, "sentAt": "2026-12-24T09:00:01.000Z"},
-]
-MESSAGES = [
-    RunMessage(WIRE[0]["id"], "look", datetime(2026, 12, 24, 9, 0, 0, 123000, UTC)),
-    RunMessage(WIRE[1]["id"], {"stop": True}, datetime(2026, 12, 24, 9, 0, 1, tzinfo=UTC)),
 ]
 WORK = entry(1, "work", output=1)
 
@@ -29,7 +24,7 @@ def inbox(seen: list[Any]) -> Any:
         await ctx.step.run("work", lambda: 1)
         got = await ctx.step.receive("message")
         seen.append(got)
-        return [m.body for m in got]
+        return [m["body"] for m in got]
 
     return wf
 
@@ -40,7 +35,7 @@ async def test_pending_commands_are_checkpointed_before_the_messages_are_taken()
     cmds = await execute(invocation("inbox"), inbox(seen), live)
     assert [types(cp["commands"]) for cp in live.checkpoints] == [["stepStarted"], ["stepCompleted"]]
     assert live.receives == [(sid("message"), "message", 2)]
-    assert seen == [MESSAGES] and cmds == [{"type": "runCompleted", "output": ["look", {"stop": True}]}]
+    assert seen == [WIRE] and cmds == [{"type": "runCompleted", "output": ["look", {"stop": True}]}]
 
 
 async def test_nothing_pending_sends_no_checkpoint_and_no_messages_is_an_empty_list() -> None:
@@ -56,7 +51,7 @@ async def test_replay_returns_the_recorded_messages() -> None:
     await execute(
         invocation("inbox", entries=[WORK, entry(2, "message", kind="value", output=WIRE)]), inbox(seen), live
     )
-    assert seen == [MESSAGES] and live.receives == []
+    assert seen == [WIRE] and live.receives == []
 
 
 def test_sync_workflows_receive_too() -> None:
@@ -108,14 +103,32 @@ async def test_a_bad_name_is_a_value_error(bad: Any) -> None:
     assert failed["type"] == "runFailed" and failed["error"]["name"] == "ValueError"
 
 
-async def test_malformed_messages_fail_the_invocation() -> None:
-    with pytest.raises(CheckpointFailed):
-        await execute(invocation("inbox", entries=[WORK]), inbox([]), FakeLive(inbox=[[{"id": "m"}]]))
+async def test_messages_go_into_steps_children_and_the_output_as_they_are() -> None:
+    @workflow("forward")
+    async def forward(ctx: Context) -> Any:
+        got = await ctx.step.receive("message")
+        kept = await ctx.step.run("keep", lambda: got)
+        if ctx.input:
+            await ctx.step.invoke("child", workflow="child", input=got)
+        return kept
+
+    live = FakeLive(inbox=[WIRE, WIRE])
+    kept, done = await execute(invocation("forward"), forward, live)
+    assert kept["output"] == WIRE and done == {"type": "runCompleted", "output": WIRE}
+    cmds = await execute(invocation("forward", input=True), forward, live)
+    assert cmds[-1]["type"] == "invoke" and cmds[-1]["input"] == WIRE
 
 
 async def test_the_live_call(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[Any, ...]] = []
-    answers = [(503, {}), (200, {"messages": WIRE}), (409, {}), (400, {}), (200, {"messages": None})]
+    answers = [
+        (503, {}),
+        (200, {"messages": WIRE}),
+        (409, {}),
+        (400, {}),
+        (200, {"messages": None}),
+        (200, {"messages": [{"id": "m"}]}),
+    ]
 
     def request(method: str, url: str, headers: dict[str, str], body: bytes, timeout: float) -> http.Response:
         calls.append((method, url, headers["Authorization"], json.loads(body)))
@@ -129,7 +142,7 @@ async def test_the_live_call(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == [sent, sent]
     with pytest.raises(InvocationSuperseded):
         await live.receive("s1", "message")
-    for _ in range(2):
+    for _ in range(3):
         with pytest.raises(CheckpointFailed):
             await live.receive("s1", "message")
-    assert len(calls) == 5
+    assert len(calls) == 6

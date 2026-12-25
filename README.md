@@ -54,6 +54,7 @@ app = serve(workflows=[onboarding, nightly], signing_secrets=[os.environ.get("EZ
 | `sleep(name, "3d")`, `sleep_until(name, when)` | A durable sleep (at most a year): the invocation ends and EZGH invokes the workflow again later. |
 | `now(name)`, `uuid(name)` | A recorded time (an aware UTC `datetime`) or UUID: the same on every replay. |
 | `patched(id)` | Guards a change to the workflow's code: `True` on the new path, `False` on the old (see [Changing a workflow's code](#changing-a-workflows-code)). |
+| `receive(name)` | The messages sent to the run since it last asked, without waiting (see [Sending to a running workflow](#sending-to-a-running-workflow)). |
 | `create_callback(name, *, timeout="7d", id=None)` | A callback URL (`cb.url`, `cb.token`); `await cb.wait()` suspends until it's completed. |
 | `invoke(name, *, workflow, input=None, id=None)` | Runs a child workflow of the same app and returns its output, or raises `ChildFailedError`. |
 | `wait_for_message(name, *, queue_id, key, timeout_seconds, id=None)` | Waits for a queue message (protocol 1.2); returns it, or `None` on timeout (see [Waiting for a message](#waiting-for-a-message)). |
@@ -222,6 +223,32 @@ await ctx.step.run("ship", lambda: shop.ship(order_id, json.loads(paid["body"]))
   Sync workflows call it without `await`.
 - Waits need a workflows-stack serving protocol 1.2; at 1.0 or 1.1 the run fails with
   `NonRetriableError`.
+
+### Sending to a running workflow
+
+`client.send(run_id, name, body)` sends a running workflow a message, and `ctx.step.receive(name)`
+returns the unread messages of that name, oldest first. It doesn't wait: with none, it returns `[]`.
+
+```python
+client.send(run_id, "message", {"text": "Look at the last deploy"})
+```
+
+```python
+for turn in range(20):
+    for m in await ctx.step.receive("message"):   # RunMessage(id, body, sent_at)
+        notes.append(m.body["text"])
+    await ctx.step.run(f"turn-{turn}", lambda: agent.turn(notes))
+```
+
+- **Read once.** The result is recorded, so replays return the same messages and each message is
+  returned by one call. A call returns at most 1 MiB and leaves the rest unread. Each call counts as
+  one of the run's steps.
+- `name` matches `^[A-Za-z0-9_.-]{1,64}$`; `body` is any JSON, at most 32 KiB.
+- **Sending** answers `{"id", "name", "sentAt"}` once the message is stored. Pass `idempotency_key` to
+  make your own retries one message. Once the run is cancelling or has ended it's a
+  `409 run_not_running`, and with 100 unread messages a `409 inbox_full`.
+- A message doesn't wake a run that sleeps or waits: it's there at the next `receive`.
+- Sync workflows call it without `await`.
 
 ### Tracing
 
@@ -418,7 +445,7 @@ run = client.start(created["app"]["id"], "onboarding", {"userId": "u_1"}, run_ke
 ```
 
 Apps (`create_app`, `get_app`, `list_apps`, `sync`, `rotate_secret`), runs (`start`, `get`, `list_runs`,
-`cancel`, `cancel_all`, `retry`, `output`, `input`, `step_output`, `events`), callbacks (`complete_callback`) and schedules
+`cancel`, `cancel_all`, `send`, `retry`, `output`, `input`, `step_output`, `events`), callbacks (`complete_callback`) and schedules
 (`create_schedule`, `get_schedule`, `list_schedules`, `update_schedule`, `pause_schedule`,
 `resume_schedule`, `delete_schedule`, `trigger_schedule`, `schedule_input`). `AsyncClient` has the same methods as
 coroutines. Responses are `TypedDict`s with the API's camelCase keys. Errors raise
@@ -435,7 +462,7 @@ callback by its URL without an API key.
 | --- | --- |
 | Signing secret (`whsec_…`) | Verifies EZGH's requests to a push app. Only `serve()` uses it. |
 | API key (`ezgh_…`) | Everything the key's owner may do: apps, runs, schedules, callbacks, and pull workers' polls. |
-| `workflows:runs` SSO token | Run calls (start, inspect, cancel, retry, complete a callback), not app management. |
+| `workflows:runs` SSO token | Run calls (start, inspect, cancel, retry, send, complete a callback), not app management. |
 | Callback URL | Completes one callback, once. Treat it as a credential and keep it private. |
 
 ### Labels

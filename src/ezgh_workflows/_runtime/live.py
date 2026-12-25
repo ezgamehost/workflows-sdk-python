@@ -20,6 +20,7 @@ class LiveIO(Protocol):
     async def checkpoint(self, cp: Checkpoint) -> None: ...
     async def journal_page(self, after_seq: int) -> Journal: ...
     async def payload(self, pid: str) -> Any: ...
+    async def receive(self, step_id: str, name: str) -> list[Any]: ...
 
 
 class InvocationSuperseded(Exception):
@@ -148,3 +149,15 @@ class HttpLive:
             return json.loads(res.body)
         except (ValueError, UnicodeDecodeError) as e:
             raise CheckpointFailed("workflows-live sent a payload that isn't JSON") from e
+
+    async def receive(self, step_id: str, name: str) -> list[Any]:
+        """Takes the run's unread messages of that name; the engine records them as the step's output,
+        so a repeat answers the same ones."""
+        res = await self._call("POST", "/v1/invocations/receive", dumps_bytes({"stepId": step_id, "name": name}))
+        try:
+            messages = json.loads(res.body)["messages"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise CheckpointFailed("workflows-live sent a malformed receive answer") from e
+        if not isinstance(messages, list):
+            raise CheckpointFailed("workflows-live sent a malformed receive answer")
+        return messages

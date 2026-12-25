@@ -50,6 +50,7 @@ from .context import (
     Callback,
     Context,
     InvocationEnded,
+    RunMessage,
     RunMeta,
     ScheduleMeta,
     Step,
@@ -142,6 +143,7 @@ def _supports_messages(version: str) -> bool:
 
 
 PATCH_ID = re.compile(r"[A-Za-z0-9._-]{1,100}")
+MESSAGE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")  # step.receive
 # Message waits (protocol 1.2): the queue's ID (a UUID), the key, and the timeout (1 s to 30 days).
 MESSAGE_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
 MIN_MESSAGE_TIMEOUT_MS = 1000
@@ -156,6 +158,14 @@ def _cause_chain(e: BaseException) -> list[BaseException]:
         out.append(cur)
         cur = cur.__cause__
     return out
+
+
+def _run_messages(v: Any) -> list[RunMessage]:
+    """step.receive's messages from the wire: the live answer's or the recorded output."""
+    try:
+        return [RunMessage(m["id"], m["body"], datetime.fromtimestamp(parse_time(m["sentAt"]), UTC)) for m in v]
+    except (KeyError, TypeError, ValueError, OverflowError, OSError) as e:
+        raise CheckpointFailed("workflows-live sent malformed messages") from e
 
 
 def _json_copy(v: Any) -> Any:
@@ -176,7 +186,7 @@ class _Call:
     retry: RetryPolicy | None = None
     timeout_ms: int | None = None
     until_ms: int | None = None
-    produce: str | None = None  # value: now | uuid | patched
+    produce: str | None = None  # value: now | uuid | patched | receive
     callback_timeout_ms: int | None = None
     sync_handle: bool = False
     workflow: str | None = None
@@ -367,6 +377,11 @@ class Execution:
             self.patches.add(sid)
             return self._register("value", sid, sid, produce="patched")
 
+    def register_receive(self, name: str) -> _Call:
+        if not isinstance(name, str) or not MESSAGE_NAME.fullmatch(name):
+            raise ValueError(f"step.receive's name matches ^[A-Za-z0-9_.-]{{1,64}}$; got {name!r}")
+        return self._register("value", name, None, produce="receive")
+
     def register_callback(self, name: str, timeout: str | int, explicit: str | None, *, sync: bool) -> _Call:
         ms = parse_duration(timeout)
         if not MIN_CALLBACK_TIMEOUT_MS <= ms <= MAX_SLEEP_MS:
@@ -513,6 +528,8 @@ class Execution:
                     return self._resolve(c, datetime.fromtimestamp(parse_time(out), UTC))
                 except (ValueError, OverflowError, OSError):
                     return self._resolve(c, out)
+            if c.produce == "receive":
+                return self._resolve(c, _run_messages(out))
             return self._resolve(c, out)
         if status == "cancelled":
             self.cancel_thrown = True
@@ -944,6 +961,15 @@ class Execution:
             parallel = self.parallel and not self.cancel_thrown
             head = next((p for p in pending if p.step_id not in self.journal), None) if parallel else c
             if head is not None and head.kind == "value" and head.step_id not in self.journal:
+                if head.produce == "receive":
+                    if self._heartbeat_cancelled():
+                        return self._end([])  # as for a new step: the next invocation carries the cancel
+                    # The engine records the messages as it hands them out, so everything before this
+                    # step is sent first and no command follows.
+                    if self.outbox:
+                        await self._checkpoint(self._take_outbox())
+                    self._resolve(head, _run_messages(await self.io.receive(head.step_id, head.name)))
+                    continue
                 recorded_value: str | bool
                 live: Any
                 if head.produce == "now":

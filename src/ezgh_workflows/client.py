@@ -101,6 +101,12 @@ class RunList(TypedDict):
     nextCursor: str | None
 
 
+class SentRunMessage(TypedDict):
+    id: str
+    name: str
+    sentAt: str
+
+
 class App(TypedDict):
     id: str
     slug: str
@@ -505,6 +511,15 @@ class Client:
                         return cancelled
                     found = False  # another pass, until one finds nothing new
 
+    def send(self, run_id: str, name: str, body: Any, *, idempotency_key: str | None = None) -> SentRunMessage:
+        """Sends a running run a message (any JSON, at most 32 KiB), which its code reads with
+        step.receive(name). The same idempotency_key sends one message. 409 run_not_running once the
+        run is cancelling or ended, 409 inbox_full at 100 unread messages."""
+        out: SentRunMessage = self._call(
+            "POST", f"/runs/{_q(run_id)}/messages", {"name": name, "body": encode_value(body)}, idempotency_key
+        )
+        return out
+
     def retry(self, run_id: str) -> Run:
         """Retries a failed run from its failed step; completed steps don't run again."""
         out: Run = self._call("POST", f"/runs/{_q(run_id)}/retry", {})
@@ -724,6 +739,9 @@ class AsyncClient:
         self, *, labels: Mapping[str, str], app_id: str | None = None, workflow: str | None = None
     ) -> int:
         return await asyncio.to_thread(self._c.cancel_all, labels=labels, app_id=app_id, workflow=workflow)
+
+    async def send(self, run_id: str, name: str, body: Any, *, idempotency_key: str | None = None) -> SentRunMessage:
+        return await asyncio.to_thread(self._c.send, run_id, name, body, idempotency_key=idempotency_key)
 
     async def retry(self, run_id: str) -> Run:
         return await asyncio.to_thread(self._c.retry, run_id)

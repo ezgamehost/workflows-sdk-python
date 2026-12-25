@@ -20,6 +20,8 @@ class FakeLive:
     payloads: dict[str, Any] = field(default_factory=dict)
     supersede_at: int | None = None
     page_requests: list[int] = field(default_factory=list)
+    inbox: list[list[dict[str, Any]]] = field(default_factory=list)  # each receive's answer
+    receives: list[tuple[str, str, int]] = field(default_factory=list)  # stepId, name, checkpoints before it
 
     async def checkpoint(self, cp: Any) -> None:
         if self.supersede_at is not None and len(self.checkpoints) + 1 >= self.supersede_at:
@@ -32,6 +34,10 @@ class FakeLive:
 
     async def payload(self, pid: str) -> Any:
         return self.payloads[pid]
+
+    async def receive(self, step_id: str, name: str) -> Any:
+        self.receives.append((step_id, name, len(self.checkpoints)))
+        return self.inbox.pop(0)
 
 
 def sid(name: str, n: int = 0) -> str:

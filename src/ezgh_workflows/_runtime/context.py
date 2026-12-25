@@ -75,6 +75,15 @@ class RunMeta:
 
 
 @dataclass(frozen=True)
+class RunMessage:
+    """A message sent to the run (Client.send), as step.receive returns it."""
+
+    id: str
+    body: Any
+    sent_at: datetime
+
+
+@dataclass(frozen=True)
 class Callback:
     """A callback: share url (or token) with whoever completes it, then await wait(). The URL is a
     credential: keep it private."""
@@ -182,6 +191,12 @@ class Step(_StepInfo):
         keeps it, and the same id again gives the same answer. id matches ^[A-Za-z0-9._-]{1,100}$."""
         return self._ex.call_async(lambda: self._ex.register_patched(id))
 
+    def receive(self, name: str) -> "asyncio.Future[list[RunMessage]]":
+        """The run's unread messages of that name (Client.send), oldest first, at once: [] when there
+        are none. Recorded: the same on every replay. One call takes at most 1 MiB; the rest stay
+        unread. name matches ^[A-Za-z0-9_.-]{1,64}$."""
+        return self._ex.call_async(lambda: self._ex.register_receive(name))
+
     def create_callback(
         self, name: str, *, timeout: str | int = "7d", id: str | None = None
     ) -> "asyncio.Future[Callback]":
@@ -253,6 +268,11 @@ class SyncStep(_StepInfo):
     def patched(self, id: str) -> bool:
         """Step.patched, blocking."""
         v: bool = self._ex.call_sync([lambda: self._ex.register_patched(id)])[0]
+        return v
+
+    def receive(self, name: str) -> list[RunMessage]:
+        """Step.receive, blocking."""
+        v: list[RunMessage] = self._ex.call_sync([lambda: self._ex.register_receive(name)])[0]
         return v
 
     def create_callback(self, name: str, *, timeout: str | int = "7d", id: str | None = None) -> SyncCallback:

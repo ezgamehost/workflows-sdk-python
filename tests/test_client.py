@@ -249,3 +249,14 @@ def test_cancel_all_needs_a_label(rec: Recorder) -> None:
     with pytest.raises(ValueError):
         client().cancel_all(labels={})
     assert rec.calls == []
+
+
+def test_send_posts_any_json_body(rec: Recorder) -> None:
+    sent = {"id": "m1", "name": "message", "sentAt": "2026-12-24T09:00:00.123Z"}
+    rec.answers = [(503, {}), (201, sent), (201, sent)]
+    assert client().send("r/1", "message", {"stop": True}, idempotency_key="k") == sent
+    assert rec.calls[-1][:2] == ("POST", BASE + "/runs/r%2F1/messages")
+    assert json.loads(rec.calls[-1][3] or b"") == {"name": "message", "body": {"stop": True}}
+    assert [c[2]["Idempotency-Key"] for c in rec.calls] == ["k", "k"]
+    client().send("r", "message", None)
+    assert json.loads(rec.calls[-1][3] or b"") == {"name": "message", "body": None}

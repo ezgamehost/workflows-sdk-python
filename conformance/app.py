@@ -285,6 +285,38 @@ async def waitmessage(ctx: Context) -> Any:
     return {"received": True, "body": m["body"], "messageId": m["messageId"]}
 
 
+@workflow("patched")
+async def patched(ctx: Context) -> Any:
+    if await ctx.step.patched("v2"):
+        return await ctx.step.run("new", lambda: "new")
+    return await ctx.step.run("old", lambda: "old")
+
+
+@workflow("patchedlater")
+async def patchedlater(ctx: Context) -> Any:
+    await ctx.step.run("before", lambda: 1)
+    await ctx.step.sleep("nap", "2s")
+    a = await ctx.step.patched("v2")
+    b = await ctx.step.patched("v2")
+    return {"a": a, "b": b, "last": await ctx.step.run("last", lambda: 2)}
+
+
+@workflow("patchedcleanup")
+async def patchedcleanup(ctx: Context) -> Any:
+    try:
+        await ctx.step.sleep("wait", "1h")
+        return "finished"
+    finally:
+        if await ctx.step.patched("v2"):
+            await ctx.step.run("cleanup", lambda: "cleaned")
+
+
+@workflow("inbox")
+async def inbox(ctx: Context) -> Any:
+    await ctx.step.run("work", lambda: 1)
+    return [m.body for m in await ctx.step.receive("message")]
+
+
 WORKFLOWS = [
     sequence,
     echo,
@@ -319,6 +351,10 @@ WORKFLOWS = [
     toowide,
     traced,
     waitmessage,
+    patched,
+    patchedlater,
+    patchedcleanup,
+    inbox,
 ]
 
 app = serve(

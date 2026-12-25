@@ -11,7 +11,7 @@ set -euo pipefail
 stack=$(cd "${1:?usage: scripts/e2e.sh <workflows-stack checkout>}" && pwd)
 root=$(pwd)
 mkdir -p .bin
-(cd "$stack" && go build -o "$root/.bin/workflows-stack" ./cmd/workflows-stack && go build -o "$root/.bin/workflows-conformance" ./cmd/workflows-conformance)
+(cd "$stack" && go build -o "$root/.bin/" ./cmd/workflows-stack ./cmd/workflows-conformance)
 uv sync --frozen --quiet
 py=$root/.venv/bin/python
 

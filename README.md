@@ -417,8 +417,8 @@ client.sync(created["app"]["id"])
 run = client.start(created["app"]["id"], "onboarding", {"userId": "u_1"}, run_key="signup-u_1")
 ```
 
-Apps (`create_app`, `get_app`, `list_apps`, `sync`, `rotate_secret`), runs (`start`, `get`, `cancel`,
-`retry`, `output`, `input`, `step_output`, `events`), callbacks (`complete_callback`) and schedules
+Apps (`create_app`, `get_app`, `list_apps`, `sync`, `rotate_secret`), runs (`start`, `get`, `list_runs`,
+`cancel`, `cancel_all`, `retry`, `output`, `input`, `step_output`, `events`), callbacks (`complete_callback`) and schedules
 (`create_schedule`, `get_schedule`, `list_schedules`, `update_schedule`, `pause_schedule`,
 `resume_schedule`, `delete_schedule`, `trigger_schedule`, `schedule_input`). `AsyncClient` has the same methods as
 coroutines. Responses are `TypedDict`s with the API's camelCase keys. Errors raise
@@ -437,6 +437,42 @@ callback by its URL without an API key.
 | API key (`ezgh_…`) | Everything the key's owner may do: apps, runs, schedules, callbacks, and pull workers' polls. |
 | `workflows:runs` SSO token | Run calls (start, inspect, cancel, retry, complete a callback), not app management. |
 | Callback URL | Completes one callback, once. Treat it as a credential and keep it private. |
+
+### Labels
+
+Label runs when you start them, then list or cancel them by label:
+
+```python
+client.start(app_id, "investigate", {"alert": alert_id}, labels={"customer": "acme", "env": "prod"})
+
+page = client.list_runs(status="running", labels={"customer": "acme"})   # {"runs": [...], "nextCursor": ...}
+stopped = client.cancel_all(labels={"customer": "acme"})                 # how many it cancelled
+```
+
+- A run has at most 10 labels. Keys match `^[A-Za-z0-9_.-]{1,64}$`; values are 1–256 bytes of UTF-8
+  without control characters. They can't be changed later, and child runs inherit them.
+- Anyone who may list runs sees their labels, so don't put secrets in them.
+- `list_runs` takes `status`, `app_id`, `workflow`, `labels` (a run must carry all of them), `limit`
+  and `cursor`, and returns the newest runs first.
+- `cancel_all(labels=..., app_id=None, workflow=None)` needs at least one label. The run list lags
+  about a second, so a run started during the call can be missed.
+
+### Limiting concurrency
+
+`concurrency` caps how many runs with the same key work at once in an app, for example one
+customer's:
+
+```python
+client.start(app_id, "investigate", {"alert": alert_id}, concurrency={"key": "acme", "limit": 3})
+```
+
+- `key` matches `^[A-Za-z0-9._:-]{1,128}$` and `limit` is 1–1,000. The rest wait their turn: runs that
+  already started go first, then the oldest.
+- A run counts while it has work to do, however many steps it runs in parallel. It doesn't count
+  while it sleeps, waits (for a callback, a message or a child) or backs off before a retry.
+- The limit in force is the one the latest start gave. Lowering it stops nothing that's running.
+- Child runs inherit the key and limit. A run's `concurrency` is `{"key", "limit", "waiting"}`, or
+  `None`; a waiting run's status is `running`.
 
 ## Development
 

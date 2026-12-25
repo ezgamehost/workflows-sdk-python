@@ -10,6 +10,8 @@ import math
 import time
 import urllib.parse
 import uuid
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, NotRequired, TypedDict
 
 from ._http import HttpError, request
@@ -45,6 +47,17 @@ class RunStep(TypedDict):
     error: dict[str, Any] | None
 
 
+class Concurrency(TypedDict):
+    """At most limit runs of the app with this key work at once; the rest wait their turn."""
+
+    key: str
+    limit: int
+
+
+class RunConcurrency(Concurrency):
+    waiting: bool  # the run is waiting its turn (its status is running)
+
+
 class Run(TypedDict):
     pipelineId: NotRequired[str | None]
     pipelineRunId: NotRequired[str | None]
@@ -60,6 +73,32 @@ class Run(TypedDict):
     createdAt: str
     updatedAt: str
     endedAt: str | None
+    labels: NotRequired[dict[str, str]]
+    concurrency: NotRequired[RunConcurrency | None]
+
+
+class RunSummary(TypedDict):
+    """A run as list_runs shows it: no steps, and its error's code and name only."""
+
+    id: str
+    runKey: str | None
+    appId: str
+    workflow: str
+    status: str
+    attempt: int
+    createdAt: str
+    updatedAt: str
+    endedAt: str | None
+    scheduleId: str | None
+    scheduledTime: str | None
+    parentRunId: str | None
+    error: dict[str, str] | None
+    labels: NotRequired[dict[str, str]]
+
+
+class RunList(TypedDict):
+    runs: list[RunSummary]
+    nextCursor: str | None
 
 
 class App(TypedDict):
@@ -148,8 +187,8 @@ def _q(s: str) -> str:
 
 
 def _query(**kw: Any) -> str:
-    q = {k: str(v) for k, v in kw.items() if v is not None}
-    return "?" + urllib.parse.urlencode(q) if q else ""
+    q = urllib.parse.urlencode({k: v for k, v in kw.items() if v is not None}, doseq=True)  # a list repeats
+    return "?" + q if q else ""
 
 
 def _retry_after(v: str | None) -> float | None:
@@ -382,15 +421,23 @@ class Client:
         input: Any = None,
         *,
         run_key: str | None = None,
+        labels: dict[str, str] | None = None,
+        concurrency: Concurrency | None = None,
         idempotency_key: str | None = None,
     ) -> Run:
         """Starts a run. With run_key, starting again with the same workflow and input returns the
-        same run, and different input is a 409 run_key_conflict."""
+        same run, and different input is a 409 run_key_conflict. labels (at most 10) are what list_runs
+        and cancel_all find runs by. With concurrency, at most limit runs of the app with that key work
+        at once."""
         body: dict[str, Any] = {"appId": app_id, "workflow": workflow}
         if input is not None:
             body["input"] = encode_value(input)
         if run_key is not None:
             body["runKey"] = run_key
+        if labels is not None:
+            body["labels"] = labels
+        if concurrency is not None:
+            body["concurrency"] = concurrency
         out: Run = self._call("POST", "/runs", body, idempotency_key)
         return out
 
@@ -398,11 +445,65 @@ class Client:
         out: Run = self._call("GET", f"/runs/{_q(run_id)}")
         return out
 
+    def list_runs(
+        self,
+        *,
+        status: str | None = None,
+        app_id: str | None = None,
+        workflow: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> RunList:
+        """The project's runs, newest first; with labels, those that carry every one of them. The list
+        lags changes by about a second."""
+        query = _query(
+            status=status,
+            appId=app_id,
+            workflow=workflow,
+            label=[f"{k}:{v}" for k, v in (labels or {}).items()],
+            limit=_limit(limit),
+            cursor=cursor,
+        )
+        out: RunList = self._call("GET", "/runs" + query)
+        return out
+
     def cancel(self, run_id: str, *, grace_period_seconds: int | None = None) -> Run:
         """The run is cancelling; its code gets grace_period_seconds (0-3600, default 300) to clean up."""
         body = {} if grace_period_seconds is None else {"gracePeriodSeconds": grace_period_seconds}
         out: Run = self._call("POST", f"/runs/{_q(run_id)}/cancel", body)
         return out
+
+    def cancel_all(self, *, labels: Mapping[str, str], app_id: str | None = None, workflow: str | None = None) -> int:
+        """Cancels every running run that carries all of labels (at least one), and returns how many
+        it cancelled. The run list lags about a second, so a run started during the call can be missed."""
+        if not labels:
+            raise ValueError("cancel_all needs at least one label")
+
+        def cancel(run_id: str) -> bool:
+            try:
+                self.cancel(run_id)
+            except WorkflowsApiError as e:
+                if e.code != "run_not_running":
+                    raise
+                return False  # it ended first
+            return True
+
+        seen: set[str] = set()
+        cancelled, found, cursor = 0, False, None
+        with ThreadPoolExecutor(8) as pool:
+            while True:
+                page = self.list_runs(
+                    status="running", app_id=app_id, workflow=workflow, labels=labels, limit=100, cursor=cursor
+                )
+                new = {r["id"] for r in page["runs"]} - seen
+                seen |= new
+                cancelled += sum(pool.map(cancel, new))
+                found, cursor = found or bool(new), page["nextCursor"]
+                if cursor is None:
+                    if not found:
+                        return cancelled
+                    found = False  # another pass, until one finds nothing new
 
     def retry(self, run_id: str) -> Run:
         """Retries a failed run from its failed step; completed steps don't run again."""
@@ -578,17 +679,51 @@ class AsyncClient:
         input: Any = None,
         *,
         run_key: str | None = None,
+        labels: dict[str, str] | None = None,
+        concurrency: Concurrency | None = None,
         idempotency_key: str | None = None,
     ) -> Run:
         return await asyncio.to_thread(
-            self._c.start, app_id, workflow, input, run_key=run_key, idempotency_key=idempotency_key
+            self._c.start,
+            app_id,
+            workflow,
+            input,
+            run_key=run_key,
+            labels=labels,
+            concurrency=concurrency,
+            idempotency_key=idempotency_key,
         )
 
     async def get(self, run_id: str) -> Run:
         return await asyncio.to_thread(self._c.get, run_id)
 
+    async def list_runs(
+        self,
+        *,
+        status: str | None = None,
+        app_id: str | None = None,
+        workflow: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> RunList:
+        return await asyncio.to_thread(
+            self._c.list_runs,
+            status=status,
+            app_id=app_id,
+            workflow=workflow,
+            labels=labels,
+            limit=limit,
+            cursor=cursor,
+        )
+
     async def cancel(self, run_id: str, *, grace_period_seconds: int | None = None) -> Run:
         return await asyncio.to_thread(self._c.cancel, run_id, grace_period_seconds=grace_period_seconds)
+
+    async def cancel_all(
+        self, *, labels: Mapping[str, str], app_id: str | None = None, workflow: str | None = None
+    ) -> int:
+        return await asyncio.to_thread(self._c.cancel_all, labels=labels, app_id=app_id, workflow=workflow)
 
     async def retry(self, run_id: str) -> Run:
         return await asyncio.to_thread(self._c.retry, run_id)

@@ -1,6 +1,8 @@
 import asyncio
 import inspect
 import json
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -165,3 +167,85 @@ def test_a_null_callback_value_is_still_a_json_body(rec: Recorder) -> None:
     assert rec.calls[-1][3] == b"null" and rec.calls[-1][2]["Content-Type"] == "application/json"
     client().delete_schedule("s")
     assert rec.calls[-1][3] is None and "Content-Type" not in rec.calls[-1][2]
+
+
+def test_start_sends_labels_and_concurrency_as_given(rec: Recorder) -> None:
+    rec.answers = [(201, {"id": "r"})]
+    client().start("app", "wf", labels={"customer": "acme"}, concurrency={"key": "acme", "limit": 3})
+    assert json.loads(rec.calls[-1][3] or b"") == {
+        "appId": "app",
+        "workflow": "wf",
+        "labels": {"customer": "acme"},
+        "concurrency": {"key": "acme", "limit": 3},
+    }
+
+
+def test_list_runs_filters(rec: Recorder) -> None:
+    rec.answers = [(200, {"runs": [], "nextCursor": None})] * 2
+    client().list_runs()
+    assert rec.calls[-1][:2] == ("GET", BASE + "/runs")
+    client().list_runs(
+        status="running", app_id="app", workflow="wf", labels={"customer": "a:b", "env": "prod"}, limit=10, cursor="c/1"
+    )
+    assert rec.calls[-1][1] == (
+        BASE
+        + "/runs?status=running&appId=app&workflow=wf&label=customer%3Aa%3Ab&label=env%3Aprod&limit=10&cursor=c%2F1"
+    )
+
+
+class Runs:
+    """The runs API behind cancel_all: scripted list pages, and a cancel answer per run."""
+
+    def __init__(self, pages: list[tuple[list[str], str | None]], refused: dict[str, tuple[int, str]]) -> None:
+        self.pages, self.refused = pages, refused
+        self.listed: list[str] = []
+        self.cancels: list[str] = []
+        self.active = self.most = 0
+        self.lock = threading.Lock()
+
+    def __call__(
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+    ) -> http.Response:
+        if method == "GET":
+            self.listed.append(url.removeprefix(BASE))
+            ids, cursor = self.pages.pop(0)
+            return http.Response(200, {}, json.dumps({"runs": [{"id": i} for i in ids], "nextCursor": cursor}).encode())
+        run = url.removeprefix(BASE + "/runs/").removesuffix("/cancel")
+        with self.lock:
+            self.cancels.append(run)
+            self.active += 1
+            self.most = max(self.most, self.active)
+        time.sleep(0.01)
+        with self.lock:
+            self.active -= 1
+        status, code = self.refused.get(run, (200, ""))
+        return http.Response(
+            status, {}, json.dumps({"id": run} if status == 200 else {"error": {"code": code}}).encode()
+        )
+
+
+def test_cancel_all_cancels_each_run_once_until_a_pass_finds_no_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = [f"r{i}" for i in range(20)]
+    # r1 comes back on the second page and r0 (the list lags) on the second pass, which finds r21.
+    runs = Runs(
+        [(first, "c1"), (["r1", "r20"], None), (["r0", "r21"], None), (["r21"], None)], {"r2": (409, "run_not_running")}
+    )
+    monkeypatch.setattr("ezgh_workflows.client.request", runs)
+    assert client().cancel_all(labels={"customer": "acme"}, app_id="app", workflow="wf") == 21
+    assert sorted(runs.cancels) == sorted([*first, "r20", "r21"])
+    assert 1 < runs.most <= 8
+    query = "/runs?status=running&appId=app&workflow=wf&label=customer%3Aacme&limit=100"
+    assert runs.listed == [query, query + "&cursor=c1", query, query]
+
+
+def test_cancel_all_raises_other_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ezgh_workflows.client.request", Runs([(["r0"], None)], {"r0": (403, "access_denied")}))
+    with pytest.raises(WorkflowsApiError) as e:
+        client().cancel_all(labels={"customer": "acme"})
+    assert e.value.code == "access_denied"
+
+
+def test_cancel_all_needs_a_label(rec: Recorder) -> None:
+    with pytest.raises(ValueError):
+        client().cancel_all(labels={})
+    assert rec.calls == []

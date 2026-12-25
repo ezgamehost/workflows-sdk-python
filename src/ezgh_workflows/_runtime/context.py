@@ -176,6 +176,12 @@ class Step(_StepInfo):
         """A random UUID, recorded: the same on every replay."""
         return self._ex.call_async(lambda: self._ex.register_value(name, "uuid"))
 
+    def patched(self, id: str) -> "asyncio.Future[bool]":
+        """Guards a change to a workflow's code: True in a run that reaches this point for the first
+        time, False in one that already went past it on older code. The answer is recorded, so a run
+        keeps it, and the same id again gives the same answer. id matches ^[A-Za-z0-9._-]{1,100}$."""
+        return self._ex.call_async(lambda: self._ex.register_patched(id))
+
     def create_callback(
         self, name: str, *, timeout: str | int = "7d", id: str | None = None
     ) -> "asyncio.Future[Callback]":
@@ -242,6 +248,11 @@ class SyncStep(_StepInfo):
 
     def uuid(self, name: str) -> str:
         v: str = self._ex.call_sync([lambda: self._ex.register_value(name, "uuid")])[0]
+        return v
+
+    def patched(self, id: str) -> bool:
+        """Step.patched, blocking."""
+        v: bool = self._ex.call_sync([lambda: self._ex.register_patched(id)])[0]
         return v
 
     def create_callback(self, name: str, *, timeout: str | int = "7d", id: str | None = None) -> SyncCallback:

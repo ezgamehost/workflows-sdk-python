@@ -141,6 +141,7 @@ def _supports_messages(version: str) -> bool:
         return False
 
 
+PATCH_ID = re.compile(r"[A-Za-z0-9._-]{1,100}")
 # Message waits (protocol 1.2): the queue's ID (a UUID), the key, and the timeout (1 s to 30 days).
 MESSAGE_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
 MIN_MESSAGE_TIMEOUT_MS = 1000
@@ -175,7 +176,7 @@ class _Call:
     retry: RetryPolicy | None = None
     timeout_ms: int | None = None
     until_ms: int | None = None
-    produce: str | None = None  # value: now | uuid
+    produce: str | None = None  # value: now | uuid | patched
     callback_timeout_ms: int | None = None
     sync_handle: bool = False
     workflow: str | None = None
@@ -223,6 +224,7 @@ class Execution:
         self.calls: list[_Call] = []
         self.counters: dict[str, int] = {}
         self.explicit_ids: set[str] = set()
+        self.patches: set[str] = set()  # step IDs of the step.patched calls made so far
         self.settled_count = 0
         self.journal: dict[str, JournalEntry] = {}
         self.outbox: list[Command] = []
@@ -352,6 +354,18 @@ class Execution:
 
     def register_value(self, name: str, what: str) -> _Call:
         return self._register("value", name, None, produce=what)
+
+    def register_patched(self, id: str) -> _Call:
+        if not isinstance(id, str) or not PATCH_ID.fullmatch(id):
+            raise ValueError(f"step.patched's id matches ^[A-Za-z0-9._-]{{1,100}}$; got {id!r}")
+        sid = f"patched:{id}"
+        with self.lock:
+            if self.closed:
+                raise InvocationEnded()
+            if sid in self.patches:  # asked before: the same answer, not a duplicate
+                return self._append_locked(_Call(len(self.calls), sid, "value", sid, produce="patched"))
+            self.patches.add(sid)
+            return self._register("value", sid, sid, produce="patched")
 
     def register_callback(self, name: str, timeout: str | int, explicit: str | None, *, sync: bool) -> _Call:
         ms = parse_duration(timeout)
@@ -898,12 +912,16 @@ class Execution:
             if step_inv:
                 return await self._step_invocation(pending)
             if inv["cancel"] and not self.cancel_thrown:
-                self.cancel_thrown = True
-                self._reject(pending[0], RunCancelledError("The run was cancelled"))
-                continue
+                # step.patched still answers while cancelling: the cancel goes to the first other call.
+                target = next((p for p in pending if p.produce != "patched"), None)
+                if target is not None:
+                    self.cancel_thrown = True
+                    self._reject(target, RunCancelledError("The run was cancelled"))
+                    continue
             if self.cancel_thrown:
-                # Only step.run cleanup steps proceed: the first other call is refused, wherever it is.
-                refused = next((p for p in pending if p.kind != "run"), None)
+                # Only step.run cleanup steps (and step.patched) proceed: the first other call is
+                # refused, wherever it is.
+                refused = next((p for p in pending if p.kind != "run" and p.produce != "patched"), None)
                 if refused is not None:
                     self._reject(
                         refused, RunCancelledError("The run is cancelling: only step.run cleanup steps can run")
@@ -926,9 +944,24 @@ class Execution:
             parallel = self.parallel and not self.cancel_thrown
             head = next((p for p in pending if p.step_id not in self.journal), None) if parallel else c
             if head is not None and head.kind == "value" and head.step_id not in self.journal:
+                recorded_value: str | bool
+                live: Any
                 if head.produce == "now":
-                    recorded_value: str = iso_from_ms(math.floor(self.now() * 1000))
-                    live: Any = datetime.fromtimestamp(parse_time(recorded_value), UTC)
+                    recorded_value = iso_from_ms(math.floor(self.now() * 1000))
+                    live = datetime.fromtimestamp(parse_time(recorded_value), UTC)
+                elif head.produce == "patched":
+                    # An entry no call has claimed: the run went past this point on older code.
+                    recorded_value = live = self.journal.keys() <= {k.step_id for k in self.calls}
+                    # Later calls with this id find the answer recorded.
+                    self.journal[head.step_id] = {
+                        "seq": 2**62,
+                        "stepId": head.step_id,
+                        "name": head.name,
+                        "kind": "value",
+                        "status": "completed",
+                        "attempt": 1,
+                        "output": live,
+                    }
                 else:
                     recorded_value = live = str(uuidlib.uuid4())
                 self.outbox.append(

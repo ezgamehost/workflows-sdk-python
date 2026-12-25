@@ -53,6 +53,7 @@ app = serve(workflows=[onboarding, nightly], signing_secrets=[os.environ.get("EZ
 | `run(name, fn, *, retry=None, timeout_ms=None, id=None)` | Runs `fn` at least once and records its JSON result; on replay the result returns without running `fn`. |
 | `sleep(name, "3d")`, `sleep_until(name, when)` | A durable sleep (at most a year): the invocation ends and EZGH invokes the workflow again later. |
 | `now(name)`, `uuid(name)` | A recorded time (an aware UTC `datetime`) or UUID: the same on every replay. |
+| `patched(id)` | Guards a change to the workflow's code: `True` on the new path, `False` on the old (see [Changing a workflow's code](#changing-a-workflows-code)). |
 | `create_callback(name, *, timeout="7d", id=None)` | A callback URL (`cb.url`, `cb.token`); `await cb.wait()` suspends until it's completed. |
 | `invoke(name, *, workflow, input=None, id=None)` | Runs a child workflow of the same app and returns its output, or raises `ChildFailedError`. |
 | `wait_for_message(name, *, queue_id, key, timeout_seconds, id=None)` | Waits for a queue message (protocol 1.2); returns it, or `None` on timeout (see [Waiting for a message](#waiting-for-a-message)). |
@@ -80,7 +81,26 @@ be caught. Recorded failures come back as `WorkflowError` (or the subclass their
 `data` and `__cause__`, the same on first execution and on replay.
 
 **Cancellation.** A cancelled run raises `RunCancelledError` at the step the workflow is waiting on.
-Catch it (or use `finally`) to run `step.run` cleanup steps; other primitives raise at once.
+Catch it (or use `finally`) to run `step.run` cleanup steps, with `step.patched` if they need it;
+other primitives raise at once.
+
+### Changing a workflow's code
+
+A run replays through your latest code, so adding, removing or reordering steps can break runs
+already past that point. Guard the change with `ctx.step.patched(id)`: it answers `True` in a run that
+reaches it for the first time, and `False` in one that already went past it on the older code.
+
+```python
+if await ctx.step.patched("fraud-check"):
+    await ctx.step.run("score", lambda: fraud.score(order_id))
+else:
+    await ctx.step.run("review", lambda: fraud.review(order_id))  # what the older code did here
+```
+
+The answer is recorded, so a run keeps its path across replays and later deploys, and asking again
+with the same `id` (`^[A-Za-z0-9._-]{1,100}$`) gives the same answer. Keep the old branch until no
+run started before the deploy is open, then delete it together with the `patched` call. Sync
+workflows call it without `await`.
 
 ### Sending to a queue
 

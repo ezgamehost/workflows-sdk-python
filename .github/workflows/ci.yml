@@ -73,10 +73,27 @@ jobs:
           path: .workflows-stack
           persist-credentials: false
       - if: steps.token.outputs.present == 'true'
+        id: line
+        run: sed -n 's/^go \([0-9]*\.[0-9]*\).*/go=\1.x/p' .workflows-stack/go.mod >> "$GITHUB_OUTPUT"
+      - if: steps.token.outputs.present == 'true'
+        id: go
         uses: actions/setup-go@v7
         with:
-          go-version-file: .workflows-stack/go.mod
-          cache-dependency-path: .workflows-stack/go.sum
+          # The runner image's own release of that line: an exact version is a download.
+          go-version: ${{ steps.line.outputs.go }}
+          cache: false
+      # setup-go sets `local`, which fails when go.mod needs a newer patch than the image has.
+      - if: steps.token.outputs.present == 'true'
+        run: echo GOTOOLCHAIN=auto >> "$GITHUB_ENV"
+      # workflows-stack's third-party packages, compiled (the e2e job saves them).
+      - if: steps.token.outputs.present == 'true'
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: stack-deps-v2-${{ steps.go.outputs.go-version }}-${{ hashFiles('.workflows-stack/go.sum') }}
       - if: steps.token.outputs.present == 'true'
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
@@ -97,22 +114,6 @@ jobs:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-      redis:
-        image: redis:8-alpine
-        ports:
-          - 6379:6379
     env:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
       REDIS_URL: redis://127.0.0.1:6379
@@ -130,6 +131,18 @@ jobs:
           elif [ "${{ github.event_name }}" = "push" ]; then
             echo "::error title=e2e can't run::WORKFLOWS_STACK_DEPLOY_KEY isn't set, so this job can't read ezgamehost/workflows-stack. On main that's a failure, not a skip: restore the deploy key."; exit 1
           else echo "::notice title=e2e skipped::WORKFLOWS_STACK_DEPLOY_KEY isn't available to this pull request; the end-to-end tests didn't run."; fi
+      # In the background, while the steps below fetch and compile. The database is thrown away.
+      - if: steps.token.outputs.present == 'true'
+        name: Postgres and Redis
+        background: true
+        run: |
+          docker run -d --name workflows-postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres --tmpfs /var/lib/postgresql \
+            postgres:18-alpine -c fsync=off -c synchronous_commit=off -c full_page_writes=off &
+          docker run -d --name workflows-redis -p 6379:6379 redis:8-alpine
+          wait $!
+          for i in $(seq 1 120); do docker exec workflows-postgres pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 0.5; done
+          docker exec workflows-postgres pg_isready -h 127.0.0.1 -U postgres
+          docker exec workflows-redis redis-cli ping
       - if: steps.token.outputs.present == 'true'
         uses: actions/checkout@v7
         with:
@@ -146,18 +159,8 @@ jobs:
           path: .workflows-stack
           persist-credentials: false
       - if: steps.token.outputs.present == 'true'
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: .workflows-stack/go.mod
-          cache-dependency-path: .workflows-stack/go.sum
-      - if: steps.token.outputs.present == 'true'
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-        with:
-          python-version: "3.13"
-      - if: steps.token.outputs.present == 'true'
-        run: uv sync --frozen
-      - if: steps.token.outputs.present == 'true'
         name: S3 fixture (workflows-stack's SeaweedFS image)
+        background: true
         run: |
           source .workflows-stack/internal/store/testdata/seaweedfs.sh
           docker run -d --name workflows-s3 -p 9000:9000 \
@@ -166,9 +169,55 @@ jobs:
           for i in $(seq 1 60); do curl -fsS "$B2_ENDPOINT/healthz" && break; sleep 1; done
           curl -fsS "$B2_ENDPOINT/healthz"
       - if: steps.token.outputs.present == 'true'
+        id: line
+        run: sed -n 's/^go \([0-9]*\.[0-9]*\).*/go=\1.x/p' .workflows-stack/go.mod >> "$GITHUB_OUTPUT"
+      - if: steps.token.outputs.present == 'true'
+        id: go
+        uses: actions/setup-go@v7
+        with:
+          # The runner image's own release of that line: an exact version is a download.
+          go-version: ${{ steps.line.outputs.go }}
+          cache: false
+      # setup-go sets `local`, which fails when go.mod needs a newer patch than the image has.
+      - if: steps.token.outputs.present == 'true'
+        run: echo GOTOOLCHAIN=auto >> "$GITHUB_ENV"
+      # workflows-stack's third-party packages, compiled (saved below).
+      - if: steps.token.outputs.present == 'true'
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: stack-deps-v2-${{ steps.go.outputs.go-version }}-${{ hashFiles('.workflows-stack/go.sum') }}
+      # Anyone can read this public repository's caches and workflows-stack is internal, so nothing of
+      # its own is compiled before the save, and go list keeps no index of its packages (goindex=0).
+      - if: steps.token.outputs.present == 'true' && steps.deps.outputs.cache-hit != 'true'
+        name: compile workflows-stack's dependencies
+        working-directory: .workflows-stack
+        run: |
+          GODEBUG=goindex=0 go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./cmd/workflows-stack ./cmd/workflows-conformance |
+            grep -v '^github.com/ezgamehost/' | xargs go build
+          if grep -rlaF ezgamehost/workflows-stack ~/.cache/go-build; then echo "::error::workflows-stack is in the cache to save"; exit 1; fi
+      - if: steps.token.outputs.present == 'true' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - if: steps.token.outputs.present == 'true'
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: "3.13"
+      - if: steps.token.outputs.present == 'true'
+        run: uv sync --frozen
+      - wait-all:
+      - if: steps.token.outputs.present == 'true'
         run: scripts/e2e.sh .workflows-stack
       - if: failure() && steps.token.outputs.present == 'true'
-        name: stack and worker logs
+        name: stack, worker and Postgres logs
         run: |
           tail -n 500 .bin/stack.log || true
           tail -n 100 .bin/worker.log || true
+          docker logs --tail 100 workflows-postgres || true
